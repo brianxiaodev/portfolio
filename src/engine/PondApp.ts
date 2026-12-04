@@ -5,12 +5,87 @@ import waterFragmentShader from './shaders/water.frag?raw'
 import waterVertexShader from './shaders/water.vert?raw'
 
 const POND_SIZE = 30
-const POND_SEGMENTS = 128
+const POND_RADIAL_SEGMENTS = 128
+const POND_ANGULAR_SEGMENTS = 256
+const CAMERA_START_HEIGHT = POND_SIZE * (2 / 3)
+const POND_FILL_SCALE = 1.1
 const WAVE_HEIGHT = 0.45
 const CLICK_IMPULSE_STRENGTH = 0.45
 const DRAG_IMPULSE_STRENGTH = 0.14
 const TRAIL_SAMPLE_SPACING = 0.012
 const MAX_TRAIL_SAMPLES_PER_FRAME = 12
+
+function createCircularPondGeometry(
+  radius: number,
+  radialSegments: number,
+  angularSegments: number,
+): THREE.BufferGeometry {
+  const verticesPerRing = angularSegments + 1
+  const vertexCount = 1 + radialSegments * verticesPerRing
+  const positions = new Float32Array(vertexCount * 3)
+  const uvs = new Float32Array(vertexCount * 2)
+  const indexCount = angularSegments * 3 + (radialSegments - 1) * angularSegments * 6
+  const indices = new Uint16Array(indexCount)
+
+  uvs[0] = 0.5
+  uvs[1] = 0.5
+
+  for (let ring = 1; ring <= radialSegments; ring += 1) {
+    const ringRadius = (ring / radialSegments) * radius
+    const ringStart = 1 + (ring - 1) * verticesPerRing
+
+    for (let segment = 0; segment <= angularSegments; segment += 1) {
+      const angle = (segment / angularSegments) * Math.PI * 2
+      const x = Math.cos(angle) * ringRadius
+      const y = Math.sin(angle) * ringRadius
+      const vertexIndex = ringStart + segment
+
+      positions[vertexIndex * 3] = x
+      positions[vertexIndex * 3 + 1] = y
+      uvs[vertexIndex * 2] = 0.5 + x / (radius * 2)
+      uvs[vertexIndex * 2 + 1] = 0.5 + y / (radius * 2)
+    }
+  }
+
+  let indexOffset = 0
+  const firstRingStart = 1
+
+  for (let segment = 0; segment < angularSegments; segment += 1) {
+    indices[indexOffset] = 0
+    indices[indexOffset + 1] = firstRingStart + segment
+    indices[indexOffset + 2] = firstRingStart + segment + 1
+    indexOffset += 3
+  }
+
+  for (let ring = 1; ring < radialSegments; ring += 1) {
+    const innerRingStart = 1 + (ring - 1) * verticesPerRing
+    const outerRingStart = innerRingStart + verticesPerRing
+
+    for (let segment = 0; segment < angularSegments; segment += 1) {
+      const innerCurrent = innerRingStart + segment
+      const innerNext = innerCurrent + 1
+      const outerCurrent = outerRingStart + segment
+      const outerNext = outerCurrent + 1
+
+      indices[indexOffset] = innerCurrent
+      indices[indexOffset + 1] = outerCurrent
+      indices[indexOffset + 2] = outerNext
+      indices[indexOffset + 3] = innerCurrent
+      indices[indexOffset + 4] = outerNext
+      indices[indexOffset + 5] = innerNext
+      indexOffset += 6
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  geometry.computeVertexNormals()
+  geometry.rotateX(-Math.PI / 2)
+
+  return geometry
+}
 
 export class PondApp {
   private readonly renderer: THREE.WebGLRenderer
@@ -24,9 +99,9 @@ export class PondApp {
   private readonly currentRippleUv = new THREE.Vector2()
   private readonly previousRippleUv = new THREE.Vector2()
   private readonly interpolatedRippleUv = new THREE.Vector2()
-  private readonly pondGeometry: THREE.PlaneGeometry
+  private readonly pondGeometry: THREE.BufferGeometry
   private readonly pondMaterial: THREE.ShaderMaterial
-  private readonly pondSurface: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
+  private readonly pondSurface: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
   private animationFrameId: number | null = null
   private activePointerId: number | null = null
   private pointerClientX = 0
@@ -44,7 +119,8 @@ export class PondApp {
     this.scene.background = new THREE.Color(0xe8ddc7)
 
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
-    this.camera.position.set(0, 7, 9)
+    this.camera.up.set(0, 1, 0)
+    this.camera.position.set(0, CAMERA_START_HEIGHT, 0.001)
     this.camera.lookAt(0, 0, 0)
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
@@ -52,17 +128,17 @@ export class PondApp {
     this.controls.enableDamping = true
     this.controls.enablePan = false
     this.controls.enableZoom = false
+    this.controls.mouseButtons.LEFT = null
+    this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE
     this.controls.maxPolarAngle = Math.PI / 2.2
     this.controls.update()
 
     this.rippleSim = new RippleSim(this.renderer)
-    this.pondGeometry = new THREE.PlaneGeometry(
-      POND_SIZE,
-      POND_SIZE,
-      POND_SEGMENTS,
-      POND_SEGMENTS,
+    this.pondGeometry = createCircularPondGeometry(
+      POND_SIZE / 2,
+      POND_RADIAL_SEGMENTS,
+      POND_ANGULAR_SEGMENTS,
     )
-    this.pondGeometry.rotateX(-Math.PI / 2)
 
     this.pondMaterial = new THREE.ShaderMaterial({
       uniforms: {
@@ -127,6 +203,15 @@ export class PondApp {
 
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
+
+    const visibleWorldHeight =
+      2 * CAMERA_START_HEIGHT * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))
+    const visibleWorldWidth = visibleWorldHeight * this.camera.aspect
+    const surfaceDiameter = Math.max(visibleWorldWidth, visibleWorldHeight) * POND_FILL_SCALE
+    const surfaceScale = surfaceDiameter / POND_SIZE
+
+    this.pondSurface.scale.set(surfaceScale, 1, surfaceScale)
+    this.pondMaterial.uniforms.uSurfaceSize.value = surfaceDiameter
   }
 
   private handlePointerDown = (event: PointerEvent): void => {
