@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { FishSystem } from './FishSystem'
 import { RippleSim, RIPPLE_SIMULATION_RESOLUTION } from './RippleSim'
 import waterFragmentShader from './shaders/water.frag?raw'
 import waterVertexShader from './shaders/water.vert?raw'
@@ -92,6 +93,7 @@ export class PondApp {
   private readonly scene: THREE.Scene
   private readonly camera: THREE.PerspectiveCamera
   private readonly controls: OrbitControls
+  private readonly fishSystem: FishSystem
   private readonly rippleSim: RippleSim
   private readonly raycaster = new THREE.Raycaster()
   private readonly raycastIntersections: THREE.Intersection[] = []
@@ -117,6 +119,11 @@ export class PondApp {
 
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0xe8ddc7)
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.3))
+
+    const fishLight = new THREE.DirectionalLight(0xffffff, 2)
+    fishLight.position.set(-4, 8, 3)
+    this.scene.add(fishLight)
 
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
     this.camera.up.set(0, 1, 0)
@@ -150,11 +157,14 @@ export class PondApp {
       },
       vertexShader: waterVertexShader,
       fragmentShader: waterFragmentShader,
+      transparent: true,
+      depthWrite: false,
       toneMapped: false,
     })
 
     this.pondSurface = new THREE.Mesh(this.pondGeometry, this.pondMaterial)
     this.scene.add(this.pondSurface)
+    this.fishSystem = new FishSystem(this.scene)
 
     const ownerDocument = this.renderer.domElement.ownerDocument
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown)
@@ -187,6 +197,7 @@ export class PondApp {
     }
 
     this.rippleSim.dispose()
+    this.fishSystem.dispose()
     this.pondGeometry.dispose()
     this.pondMaterial.dispose()
     this.renderer.dispose()
