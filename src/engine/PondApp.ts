@@ -164,7 +164,7 @@ export class PondApp {
 
     this.pondSurface = new THREE.Mesh(this.pondGeometry, this.pondMaterial)
     this.scene.add(this.pondSurface)
-    this.fishSystem = new FishSystem(this.scene)
+    this.fishSystem = new FishSystem(this.scene, POND_SIZE / 2)
 
     const ownerDocument = this.renderer.domElement.ownerDocument
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown)
@@ -223,6 +223,7 @@ export class PondApp {
 
     this.pondSurface.scale.set(surfaceScale, 1, surfaceScale)
     this.pondMaterial.uniforms.uSurfaceSize.value = surfaceDiameter
+    this.fishSystem.setPondRadius((POND_SIZE / 2) * surfaceScale)
   }
 
   private handlePointerDown = (event: PointerEvent): void => {
@@ -346,6 +347,7 @@ export class PondApp {
     this.controls.update()
     this.processPointerSample()
     this.rippleSim.update(deltaSeconds)
+    this.fishSystem.update(deltaSeconds)
     this.pondMaterial.uniforms.uRippleState.value = this.rippleSim.texture
     this.renderer.render(this.scene, this.camera)
     this.animationFrameId = window.requestAnimationFrame(this.renderFrame)
