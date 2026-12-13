@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { FishSystem } from './FishSystem'
 import { RippleSim, RIPPLE_SIMULATION_RESOLUTION } from './RippleSim'
 import waterFragmentShader from './shaders/water.frag?raw'
 import waterVertexShader from './shaders/water.vert?raw'
@@ -8,12 +9,25 @@ const POND_SIZE = 30
 const POND_RADIAL_SEGMENTS = 128
 const POND_ANGULAR_SEGMENTS = 256
 const CAMERA_START_HEIGHT = POND_SIZE * (2 / 3)
-const POND_FILL_SCALE = 1.1
+const POND_DIAGONAL_SCALE = 1.3
 const WAVE_HEIGHT = 0.45
 const CLICK_IMPULSE_STRENGTH = -0.3
 const DRAG_IMPULSE_STRENGTH = -0.1
+const FISH_WAKE_IMPULSE_STRENGTH = -0.02
 const TRAIL_SAMPLE_SPACING = 0.012
 const MAX_TRAIL_SAMPLES_PER_FRAME = 12
+
+function getPondSurfaceDiameter(
+  width: number,
+  height: number,
+  cameraFov: number,
+): number {
+  const visibleWorldHeight =
+    2 * CAMERA_START_HEIGHT * Math.tan(THREE.MathUtils.degToRad(cameraFov / 2))
+  const visibleWorldWidth = visibleWorldHeight * (width / height)
+
+  return Math.hypot(visibleWorldWidth, visibleWorldHeight) * POND_DIAGONAL_SCALE
+}
 
 function createCircularPondGeometry(
   radius: number,
@@ -92,6 +106,7 @@ export class PondApp {
   private readonly scene: THREE.Scene
   private readonly camera: THREE.PerspectiveCamera
   private readonly controls: OrbitControls
+  private readonly fishSystem: FishSystem
   private readonly rippleSim: RippleSim
   private readonly raycaster = new THREE.Raycaster()
   private readonly raycastIntersections: THREE.Intersection[] = []
@@ -99,6 +114,10 @@ export class PondApp {
   private readonly currentRippleUv = new THREE.Vector2()
   private readonly previousRippleUv = new THREE.Vector2()
   private readonly interpolatedRippleUv = new THREE.Vector2()
+  private readonly fishWakeUv = new THREE.Vector2()
+  private readonly currentPondPoint = new THREE.Vector3()
+  private readonly previousPondPoint = new THREE.Vector3()
+  private readonly interpolatedPondPoint = new THREE.Vector3()
   private readonly pondGeometry: THREE.BufferGeometry
   private readonly pondMaterial: THREE.ShaderMaterial
   private readonly pondSurface: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
@@ -111,12 +130,28 @@ export class PondApp {
   private lastFrameTime: number | null = null
   private disposed = false
 
+  private readonly addFishWakeImpulse = (x: number, z: number): void => {
+    const surfaceDiameter = this.pondMaterial.uniforms.uSurfaceSize.value
+    if (Math.hypot(x, z) > surfaceDiameter / 2) return
+
+    this.fishWakeUv.set(
+      0.5 + x / surfaceDiameter,
+      0.5 - z / surfaceDiameter,
+    )
+    this.rippleSim.addImpulse(this.fishWakeUv, FISH_WAKE_IMPULSE_STRENGTH)
+  }
+
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
     this.renderer.setClearColor(0xe8ddc7)
 
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0xe8ddc7)
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.3))
+
+    const fishLight = new THREE.DirectionalLight(0xffffff, 2)
+    fishLight.position.set(-4, 8, 3)
+    this.scene.add(fishLight)
 
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
     this.camera.up.set(0, 1, 0)
@@ -150,11 +185,24 @@ export class PondApp {
       },
       vertexShader: waterVertexShader,
       fragmentShader: waterFragmentShader,
+      transparent: true,
+      depthWrite: false,
       toneMapped: false,
     })
 
     this.pondSurface = new THREE.Mesh(this.pondGeometry, this.pondMaterial)
     this.scene.add(this.pondSurface)
+    const initialCanvasWidth = canvas.clientWidth
+    const initialCanvasHeight = canvas.clientHeight
+    const initialPondRadius =
+      initialCanvasWidth > 0 && initialCanvasHeight > 0
+        ? getPondSurfaceDiameter(
+            initialCanvasWidth,
+            initialCanvasHeight,
+            this.camera.fov,
+          ) / 2
+        : POND_SIZE / 2
+    this.fishSystem = new FishSystem(this.scene, initialPondRadius)
 
     const ownerDocument = this.renderer.domElement.ownerDocument
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown)
@@ -187,6 +235,7 @@ export class PondApp {
     }
 
     this.rippleSim.dispose()
+    this.fishSystem.dispose()
     this.pondGeometry.dispose()
     this.pondMaterial.dispose()
     this.renderer.dispose()
@@ -204,14 +253,16 @@ export class PondApp {
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
 
-    const visibleWorldHeight =
-      2 * CAMERA_START_HEIGHT * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))
-    const visibleWorldWidth = visibleWorldHeight * this.camera.aspect
-    const surfaceDiameter = Math.max(visibleWorldWidth, visibleWorldHeight) * POND_FILL_SCALE
+    const surfaceDiameter = getPondSurfaceDiameter(
+      width,
+      height,
+      this.camera.fov,
+    )
     const surfaceScale = surfaceDiameter / POND_SIZE
 
     this.pondSurface.scale.set(surfaceScale, 1, surfaceScale)
     this.pondMaterial.uniforms.uSurfaceSize.value = surfaceDiameter
+    this.fishSystem.setPondRadius((POND_SIZE / 2) * surfaceScale)
   }
 
   private handlePointerDown = (event: PointerEvent): void => {
@@ -225,11 +276,17 @@ export class PondApp {
       event.clientX,
       event.clientY,
       this.currentRippleUv,
+      this.currentPondPoint,
     )
 
     if (this.hasPreviousRippleUv) {
       this.rippleSim.addImpulse(this.currentRippleUv, CLICK_IMPULSE_STRENGTH)
       this.previousRippleUv.copy(this.currentRippleUv)
+      this.previousPondPoint.copy(this.currentPondPoint)
+      this.fishSystem.scatterFromPoint(
+        this.currentPondPoint.x,
+        this.currentPondPoint.z,
+      )
     }
   }
 
@@ -258,7 +315,12 @@ export class PondApp {
     this.hasPreviousRippleUv = false
   }
 
-  private getPondUv(clientX: number, clientY: number, target: THREE.Vector2): boolean {
+  private getPondUv(
+    clientX: number,
+    clientY: number,
+    target: THREE.Vector2,
+    targetWorldPoint?: THREE.Vector3,
+  ): boolean {
     const bounds = this.renderer.domElement.getBoundingClientRect()
     const x = clientX - bounds.left
     const y = clientY - bounds.top
@@ -280,9 +342,10 @@ export class PondApp {
     this.raycaster.intersectObject(this.pondSurface, false, this.raycastIntersections)
 
     const intersection = this.raycastIntersections[0]
-    if (!intersection?.uv) return false
+    if (!intersection?.uv || (targetWorldPoint && !intersection.point)) return false
 
     target.copy(intersection.uv)
+    targetWorldPoint?.copy(intersection.point)
     return true
   }
 
@@ -291,14 +354,26 @@ export class PondApp {
 
     this.pointerSamplePending = false
 
-    if (!this.getPondUv(this.pointerClientX, this.pointerClientY, this.currentRippleUv)) {
+    if (
+      !this.getPondUv(
+        this.pointerClientX,
+        this.pointerClientY,
+        this.currentRippleUv,
+        this.currentPondPoint,
+      )
+    ) {
       this.hasPreviousRippleUv = false
       return
     }
 
     if (!this.hasPreviousRippleUv) {
       this.rippleSim.addImpulse(this.currentRippleUv, CLICK_IMPULSE_STRENGTH)
+      this.fishSystem.scatterFromPoint(
+        this.currentPondPoint.x,
+        this.currentPondPoint.z,
+      )
       this.previousRippleUv.copy(this.currentRippleUv)
+      this.previousPondPoint.copy(this.currentPondPoint)
       this.hasPreviousRippleUv = true
       return
     }
@@ -315,10 +390,20 @@ export class PondApp {
         THREE.MathUtils.lerp(this.previousRippleUv.x, this.currentRippleUv.x, progress),
         THREE.MathUtils.lerp(this.previousRippleUv.y, this.currentRippleUv.y, progress),
       )
+      this.interpolatedPondPoint.lerpVectors(
+        this.previousPondPoint,
+        this.currentPondPoint,
+        progress,
+      )
       this.rippleSim.addImpulse(this.interpolatedRippleUv, DRAG_IMPULSE_STRENGTH)
+      this.fishSystem.scatterFromPoint(
+        this.interpolatedPondPoint.x,
+        this.interpolatedPondPoint.z,
+      )
     }
 
     this.previousRippleUv.copy(this.currentRippleUv)
+    this.previousPondPoint.copy(this.currentPondPoint)
 
     if (this.activePointerId === null) {
       this.hasPreviousRippleUv = false
@@ -334,6 +419,8 @@ export class PondApp {
 
     this.controls.update()
     this.processPointerSample()
+    this.fishSystem.update(deltaSeconds)
+    this.fishSystem.drainSurfaceWakePositions(this.addFishWakeImpulse)
     this.rippleSim.update(deltaSeconds)
     this.pondMaterial.uniforms.uRippleState.value = this.rippleSim.texture
     this.renderer.render(this.scene, this.camera)
