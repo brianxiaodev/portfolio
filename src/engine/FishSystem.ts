@@ -27,14 +27,24 @@ const MAX_FRAME_DELTA_SECONDS = 0.1
 const MIN_FISH_SPEED = 0.55
 const MAX_FISH_SPEED = 1.15
 const MAX_FISH_TURN_RATE = 0.35
+const SCATTER_TURN_RATE = 4
 const MAX_FISH_FORCE = 0.55
 const NEIGHBOR_RADIUS = 4.5
 const SEPARATION_RADIUS = BODY_HALF_LENGTH * 2 + BODY_WIDTH * 2 + 1.8
-const BOUNDARY_MARGIN = 5
+const SCATTER_RADIUS = 9
+const SCATTER_DURATION = 3
+const SCATTER_SPEED_BOOST = 4
+const SCATTER_SPEED_RESPONSE = 24
+const CRUISE_SPEED_RECOVERY = 3
+const MIN_SCATTER_STRENGTH = 0.55
+const SCATTER_STEERING_WEIGHT = 5
+const BOUNDARY_LOOKAHEAD_SECONDS = 0.2
+const BOUNDARY_MARGIN = 1
+const BOUNDARY_STEERING_FRACTION = 0.6
 const SEPARATION_WEIGHT = 2.2
 const ALIGNMENT_WEIGHT = 0.25
 const COHESION_WEIGHT = 0.2
-const BOUNDARY_WEIGHT = 2.2
+const BOUNDARY_WEIGHT = 3.2
 const WANDER_WEIGHT = 0.45
 const WANDER_ANGLE = 0.7
 const MIN_WANDER_ANGULAR_SPEED = 0.35
@@ -57,10 +67,18 @@ interface FishAgent {
   group: THREE.Group
   velocity: THREE.Vector3
   acceleration: THREE.Vector3
+  speed: number
+  cruiseSpeed: number
   heading: number
   wanderPhase: number
   wanderAngularSpeed: number
   wanderAmplitude: number
+  scatterSourceX: number
+  scatterSourceZ: number
+  scatterDirectionX: number
+  scatterDirectionZ: number
+  scatterTimeRemaining: number
+  scatterStrength: number
   bodyGeometry: THREE.BufferGeometry
   bodyPositionAttribute: THREE.BufferAttribute
   baseBodyPositions: Float32Array
@@ -460,7 +478,11 @@ export class FishSystem {
       const spawnAngle = (index / FISH_COUNT) * Math.PI * 2 + Math.random() * 0.5
       const spawnRadius = Math.sqrt(Math.random()) * pondRadius * 0.35
       const heading = Math.random() * Math.PI * 2
-      const speed = THREE.MathUtils.lerp(0.55, MAX_FISH_SPEED, Math.random())
+      const speed = THREE.MathUtils.lerp(
+        MIN_FISH_SPEED,
+        MAX_FISH_SPEED,
+        Math.random(),
+      )
       group.position.set(
         Math.cos(spawnAngle) * spawnRadius,
         FISH_DEPTH,
@@ -476,6 +498,8 @@ export class FishSystem {
         group,
         velocity,
         acceleration: new THREE.Vector3(),
+        speed,
+        cruiseSpeed: speed,
         heading,
         wanderPhase: Math.random() * Math.PI * 2,
         wanderAngularSpeed: THREE.MathUtils.lerp(
@@ -484,6 +508,12 @@ export class FishSystem {
           Math.random(),
         ),
         wanderAmplitude: THREE.MathUtils.lerp(0.45, WANDER_ANGLE, Math.random()),
+        scatterSourceX: 0,
+        scatterSourceZ: 0,
+        scatterDirectionX: 0,
+        scatterDirectionZ: 0,
+        scatterTimeRemaining: 0,
+        scatterStrength: 0,
         bodyGeometry: body.geometry,
         bodyPositionAttribute: body.positionAttribute,
         baseBodyPositions: body.basePositions,
@@ -503,6 +533,45 @@ export class FishSystem {
 
   setPondRadius(radius: number): void {
     this.pondRadius = Math.max(radius, BODY_HALF_LENGTH * 2 + 1)
+  }
+
+  scatterFromPoint(x: number, z: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      throw new RangeError('Scatter position must contain finite coordinates.')
+    }
+
+    for (let index = 0; index < this.fish.length; index += 1) {
+      const fish = this.fish[index]
+      const offsetX = fish.group.position.x - x
+      const offsetZ = fish.group.position.z - z
+      const distance = Math.hypot(offsetX, offsetZ)
+      if (distance >= SCATTER_RADIUS) continue
+
+      fish.scatterSourceX = x
+      fish.scatterSourceZ = z
+
+      if (distance > 0) {
+        fish.scatterDirectionX = offsetX / distance
+        fish.scatterDirectionZ = offsetZ / distance
+      } else {
+        const scatterAngle =
+          fish.heading +
+          Math.PI +
+          (index - (this.fish.length - 1) / 2) * 0.45
+        fish.scatterDirectionX = Math.cos(scatterAngle)
+        fish.scatterDirectionZ = -Math.sin(scatterAngle)
+      }
+
+      fish.scatterStrength = Math.max(
+        fish.scatterStrength,
+        THREE.MathUtils.lerp(
+          MIN_SCATTER_STRENGTH,
+          1,
+          1 - distance / SCATTER_RADIUS,
+        ),
+      )
+      fish.scatterTimeRemaining = SCATTER_DURATION
+    }
   }
 
   update(deltaSeconds: number): void {
@@ -566,34 +635,103 @@ export class FishSystem {
     for (const fish of this.fish) {
       fish.velocity.addScaledVector(fish.acceleration, deltaSeconds)
       const desiredSpeed = fish.velocity.length()
-      if (desiredSpeed > 0) {
-        const desiredHeading = Math.atan2(-fish.velocity.z, fish.velocity.x)
+      const scatterIntensity = this.getScatterIntensity(fish)
+      const boundaryInfluence = this.getBoundaryInfluence(fish)
+      let targetX = fish.velocity.x
+      let targetZ = fish.velocity.z
+      if (scatterIntensity > 0) {
+        const awayX = fish.group.position.x - fish.scatterSourceX
+        const awayZ = fish.group.position.z - fish.scatterSourceZ
+        if (awayX !== 0 || awayZ !== 0) {
+          targetX = awayX
+          targetZ = awayZ
+        } else {
+          targetX = fish.scatterDirectionX
+          targetZ = fish.scatterDirectionZ
+        }
+      }
+
+      let targetLength = Math.hypot(targetX, targetZ)
+      if (targetLength > 0) {
+        targetX /= targetLength
+        targetZ /= targetLength
+      } else {
+        targetX = Math.cos(fish.heading)
+        targetZ = -Math.sin(fish.heading)
+      }
+
+      if (boundaryInfluence > 0) {
+        const distanceFromCenter = Math.hypot(
+          fish.group.position.x,
+          fish.group.position.z,
+        )
+        if (distanceFromCenter > 0) {
+          targetX = THREE.MathUtils.lerp(
+            targetX,
+            -fish.group.position.x / distanceFromCenter,
+            boundaryInfluence,
+          )
+          targetZ = THREE.MathUtils.lerp(
+            targetZ,
+            -fish.group.position.z / distanceFromCenter,
+            boundaryInfluence,
+          )
+          targetLength = Math.hypot(targetX, targetZ)
+          if (targetLength > 0) {
+            targetX /= targetLength
+            targetZ /= targetLength
+          } else {
+            targetX = -fish.group.position.x / distanceFromCenter
+            targetZ = -fish.group.position.z / distanceFromCenter
+          }
+        }
+      }
+
+      if (desiredSpeed > 0 || scatterIntensity > 0 || boundaryInfluence > 0) {
+        const desiredHeading = Math.atan2(-targetZ, targetX)
         const headingDifference = Math.atan2(
           Math.sin(desiredHeading - fish.heading),
           Math.cos(desiredHeading - fish.heading),
         )
-        const maxHeadingChange = MAX_FISH_TURN_RATE * deltaSeconds
+        const turnInfluence = Math.max(scatterIntensity, boundaryInfluence)
+        const maxTurnRate =
+          THREE.MathUtils.lerp(
+            MAX_FISH_TURN_RATE,
+            SCATTER_TURN_RATE,
+            turnInfluence,
+          )
+        const maxHeadingChange = maxTurnRate * deltaSeconds
         fish.heading += THREE.MathUtils.clamp(
           headingDifference,
           -maxHeadingChange,
           maxHeadingChange,
         )
       }
-      const speed = THREE.MathUtils.clamp(
-        desiredSpeed,
-        MIN_FISH_SPEED,
-        MAX_FISH_SPEED,
+      const targetSpeed =
+        fish.cruiseSpeed + SCATTER_SPEED_BOOST * scatterIntensity
+      fish.speed = THREE.MathUtils.damp(
+        fish.speed,
+        targetSpeed,
+        targetSpeed > fish.speed
+          ? SCATTER_SPEED_RESPONSE
+          : CRUISE_SPEED_RECOVERY,
+        deltaSeconds,
       )
       fish.velocity.set(
-        Math.cos(fish.heading) * speed,
+        Math.cos(fish.heading) * fish.speed,
         0,
-        -Math.sin(fish.heading) * speed,
+        -Math.sin(fish.heading) * fish.speed,
       )
       fish.group.position.addScaledVector(fish.velocity, deltaSeconds)
       fish.group.position.y = FISH_DEPTH
       fish.group.rotation.y = fish.heading
       this.recordPosition(fish)
       this.updateBodyGeometry(fish)
+      fish.scatterTimeRemaining = Math.max(
+        0,
+        fish.scatterTimeRemaining - deltaSeconds,
+      )
+      if (fish.scatterTimeRemaining === 0) fish.scatterStrength = 0
     }
   }
 
@@ -899,6 +1037,25 @@ export class FishSystem {
       )
     }
 
+    const scatterIntensity = this.getScatterIntensity(fish)
+    if (scatterIntensity > 0) {
+      const offsetX = fish.group.position.x - fish.scatterSourceX
+      const offsetZ = fish.group.position.z - fish.scatterSourceZ
+      const distance = Math.hypot(offsetX, offsetZ)
+      const scatterDirectionX =
+        distance > 0 ? offsetX / distance : fish.scatterDirectionX
+      const scatterDirectionZ =
+        distance > 0 ? offsetZ / distance : fish.scatterDirectionZ
+
+      this.addSteering(
+        fish,
+        scatterDirectionX,
+        scatterDirectionZ,
+        SCATTER_STEERING_WEIGHT * scatterIntensity,
+        fish.cruiseSpeed + SCATTER_SPEED_BOOST * scatterIntensity,
+      )
+    }
+
     const wanderHeading =
       fish.heading + Math.sin(fish.wanderPhase) * fish.wanderAmplitude
     this.addSteering(
@@ -911,19 +1068,9 @@ export class FishSystem {
 
   private applyBoundarySteering(fish: FishAgent): void {
     const position = fish.group.position
-    const distanceFromCenter = Math.hypot(position.x, position.z)
-    const safeRadius = Math.max(this.pondRadius - BODY_HALF_LENGTH * 2 - 0.5, 0)
-    const steeringStart = Math.max(
-      safeRadius - Math.min(BOUNDARY_MARGIN, safeRadius * 0.35),
-      0,
-    )
-    if (distanceFromCenter <= steeringStart || distanceFromCenter === 0) return
+    const boundaryInfluence = this.getBoundaryInfluence(fish)
+    if (boundaryInfluence === 0) return
 
-    const boundaryInfluence = THREE.MathUtils.smoothstep(
-      distanceFromCenter,
-      steeringStart,
-      safeRadius,
-    )
     this.addSteering(
       fish,
       -position.x,
@@ -932,18 +1079,54 @@ export class FishSystem {
     )
   }
 
+  private getBoundaryInfluence(fish: FishAgent): number {
+    const position = fish.group.position
+    const distanceFromCenter = Math.hypot(position.x, position.z)
+    if (distanceFromCenter === 0) return 0
+
+    const safeRadius = this.getSafePondRadius()
+    const steeringStart = Math.max(
+      safeRadius -
+        Math.min(BOUNDARY_MARGIN, safeRadius * BOUNDARY_STEERING_FRACTION),
+      0,
+    )
+    const radialX = position.x / distanceFromCenter
+    const radialZ = position.z / distanceFromCenter
+    const outwardSpeed = Math.max(
+      0,
+      fish.velocity.x * radialX + fish.velocity.z * radialZ,
+    )
+    const predictedDistance =
+      distanceFromCenter + outwardSpeed * BOUNDARY_LOOKAHEAD_SECONDS
+
+    return THREE.MathUtils.smoothstep(
+      predictedDistance,
+      steeringStart,
+      safeRadius,
+    )
+  }
+
+  private getSafePondRadius(): number {
+    return Math.max(this.pondRadius - BODY_HALF_LENGTH * 2 - 0.5, 0)
+  }
+
   private addSteering(
     fish: FishAgent,
     targetX: number,
     targetZ: number,
     weight: number,
+    targetSpeed = MAX_FISH_SPEED,
   ): void {
     const targetLength = Math.hypot(targetX, targetZ)
     if (targetLength === 0) return
 
-    const steeringX = (targetX / targetLength) * MAX_FISH_SPEED - fish.velocity.x
-    const steeringZ = (targetZ / targetLength) * MAX_FISH_SPEED - fish.velocity.z
+    const steeringX = (targetX / targetLength) * targetSpeed - fish.velocity.x
+    const steeringZ = (targetZ / targetLength) * targetSpeed - fish.velocity.z
     this.steering.set(steeringX, 0, steeringZ).clampLength(0, MAX_FISH_FORCE)
     fish.acceleration.addScaledVector(this.steering, weight)
+  }
+
+  private getScatterIntensity(fish: FishAgent): number {
+    return fish.scatterStrength * (fish.scatterTimeRemaining / SCATTER_DURATION)
   }
 }

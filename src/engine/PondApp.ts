@@ -101,6 +101,9 @@ export class PondApp {
   private readonly currentRippleUv = new THREE.Vector2()
   private readonly previousRippleUv = new THREE.Vector2()
   private readonly interpolatedRippleUv = new THREE.Vector2()
+  private readonly currentPondPoint = new THREE.Vector3()
+  private readonly previousPondPoint = new THREE.Vector3()
+  private readonly interpolatedPondPoint = new THREE.Vector3()
   private readonly pondGeometry: THREE.BufferGeometry
   private readonly pondMaterial: THREE.ShaderMaterial
   private readonly pondSurface: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
@@ -237,11 +240,17 @@ export class PondApp {
       event.clientX,
       event.clientY,
       this.currentRippleUv,
+      this.currentPondPoint,
     )
 
     if (this.hasPreviousRippleUv) {
       this.rippleSim.addImpulse(this.currentRippleUv, CLICK_IMPULSE_STRENGTH)
       this.previousRippleUv.copy(this.currentRippleUv)
+      this.previousPondPoint.copy(this.currentPondPoint)
+      this.fishSystem.scatterFromPoint(
+        this.currentPondPoint.x,
+        this.currentPondPoint.z,
+      )
     }
   }
 
@@ -270,7 +279,12 @@ export class PondApp {
     this.hasPreviousRippleUv = false
   }
 
-  private getPondUv(clientX: number, clientY: number, target: THREE.Vector2): boolean {
+  private getPondUv(
+    clientX: number,
+    clientY: number,
+    target: THREE.Vector2,
+    targetWorldPoint?: THREE.Vector3,
+  ): boolean {
     const bounds = this.renderer.domElement.getBoundingClientRect()
     const x = clientX - bounds.left
     const y = clientY - bounds.top
@@ -292,9 +306,10 @@ export class PondApp {
     this.raycaster.intersectObject(this.pondSurface, false, this.raycastIntersections)
 
     const intersection = this.raycastIntersections[0]
-    if (!intersection?.uv) return false
+    if (!intersection?.uv || (targetWorldPoint && !intersection.point)) return false
 
     target.copy(intersection.uv)
+    targetWorldPoint?.copy(intersection.point)
     return true
   }
 
@@ -303,14 +318,26 @@ export class PondApp {
 
     this.pointerSamplePending = false
 
-    if (!this.getPondUv(this.pointerClientX, this.pointerClientY, this.currentRippleUv)) {
+    if (
+      !this.getPondUv(
+        this.pointerClientX,
+        this.pointerClientY,
+        this.currentRippleUv,
+        this.currentPondPoint,
+      )
+    ) {
       this.hasPreviousRippleUv = false
       return
     }
 
     if (!this.hasPreviousRippleUv) {
       this.rippleSim.addImpulse(this.currentRippleUv, CLICK_IMPULSE_STRENGTH)
+      this.fishSystem.scatterFromPoint(
+        this.currentPondPoint.x,
+        this.currentPondPoint.z,
+      )
       this.previousRippleUv.copy(this.currentRippleUv)
+      this.previousPondPoint.copy(this.currentPondPoint)
       this.hasPreviousRippleUv = true
       return
     }
@@ -327,10 +354,20 @@ export class PondApp {
         THREE.MathUtils.lerp(this.previousRippleUv.x, this.currentRippleUv.x, progress),
         THREE.MathUtils.lerp(this.previousRippleUv.y, this.currentRippleUv.y, progress),
       )
+      this.interpolatedPondPoint.lerpVectors(
+        this.previousPondPoint,
+        this.currentPondPoint,
+        progress,
+      )
       this.rippleSim.addImpulse(this.interpolatedRippleUv, DRAG_IMPULSE_STRENGTH)
+      this.fishSystem.scatterFromPoint(
+        this.interpolatedPondPoint.x,
+        this.interpolatedPondPoint.z,
+      )
     }
 
     this.previousRippleUv.copy(this.currentRippleUv)
+    this.previousPondPoint.copy(this.currentPondPoint)
 
     if (this.activePointerId === null) {
       this.hasPreviousRippleUv = false
