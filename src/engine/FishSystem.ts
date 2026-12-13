@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 
-const FISH_DEPTH = -3
+const SHALLOWEST_FISH_DEPTH = -3
+const DEEPEST_FISH_DEPTH = -6
 const BODY_HALF_LENGTH = 1.55
 const BODY_LONGITUDINAL_SEGMENTS = 48
 const BODY_RADIAL_SEGMENTS = 24
@@ -19,19 +20,27 @@ const BODY_PROFILE_POWER = 1.05
 const BODY_COLOR = '#ffffff'
 const PATCH_COLOR = '#eb5f0e'
 const BLACK_PATCH_COLOR = '#211d19'
-const FISH_COUNT = 3
+const KOI_COLORS = [BODY_COLOR, PATCH_COLOR, BLACK_PATCH_COLOR] as const
+const WHITE_BODY_FRACTION = 0.7
+type KoiColor = (typeof KOI_COLORS)[number]
+const FISH_COUNT = 20
+const FISH_WAKE_INTERVAL = 0.8
 const FIXED_STEP_SECONDS = 1 / 60
 const PATH_HISTORY_SECONDS = 4
 const PATH_HISTORY_CAPACITY = Math.ceil(PATH_HISTORY_SECONDS / FIXED_STEP_SECONDS)
 const MAX_FRAME_DELTA_SECONDS = 0.1
 const MIN_FISH_SPEED = 0.55
 const MAX_FISH_SPEED = 1.15
+const MIN_FISH_SCALE = 0.75
+const MAX_FISH_SCALE = 1.5
 const MAX_FISH_TURN_RATE = 0.35
 const SCATTER_TURN_RATE = 4
 const MAX_FISH_FORCE = 0.55
-const NEIGHBOR_RADIUS = 4.5
-const SEPARATION_RADIUS = BODY_HALF_LENGTH * 2 + BODY_WIDTH * 2 + 1.8
-const SCATTER_RADIUS = 9
+const NEIGHBOR_RADIUS = 12
+const SEPARATION_RADIUS = BODY_HALF_LENGTH * 2 + BODY_WIDTH * 2 + 2.5
+const EDGE_CLEARANCE = BODY_WIDTH + 0.5
+const EDGE_OVERHANG = 1.5
+const SCATTER_RADIUS = 6
 const SCATTER_DURATION = 3
 const SCATTER_SPEED_BOOST = 4
 const SCATTER_SPEED_RESPONSE = 24
@@ -41,9 +50,9 @@ const SCATTER_STEERING_WEIGHT = 5
 const BOUNDARY_LOOKAHEAD_SECONDS = 0.2
 const BOUNDARY_MARGIN = 1
 const BOUNDARY_STEERING_FRACTION = 0.6
-const SEPARATION_WEIGHT = 2.2
-const ALIGNMENT_WEIGHT = 0.25
-const COHESION_WEIGHT = 0.2
+const SEPARATION_WEIGHT = 3.2
+const ALIGNMENT_WEIGHT = 0.45
+const COHESION_WEIGHT = 0.8
 const BOUNDARY_WEIGHT = 3.2
 const WANDER_WEIGHT = 0.45
 const WANDER_ANGLE = 0.7
@@ -60,7 +69,13 @@ interface BodyPatch {
   lengthRadius: number
   angleCenter: number
   angleRadius: number
-  color: 'orange' | 'black'
+  color: 'patch1' | 'patch2'
+}
+
+interface KoiColorAssignment {
+  body: string
+  patch1: string
+  patch2: string
 }
 
 interface FishAgent {
@@ -69,6 +84,8 @@ interface FishAgent {
   acceleration: THREE.Vector3
   speed: number
   cruiseSpeed: number
+  depth: number
+  sizeScale: number
   heading: number
   wanderPhase: number
   wanderAngularSpeed: number
@@ -79,6 +96,7 @@ interface FishAgent {
   scatterDirectionZ: number
   scatterTimeRemaining: number
   scatterStrength: number
+  wakeTimeRemaining: number
   bodyGeometry: THREE.BufferGeometry
   bodyPositionAttribute: THREE.BufferAttribute
   baseBodyPositions: Float32Array
@@ -125,27 +143,71 @@ function createPositionHistory(
   return history
 }
 
+function createKoiColorAssignment(body: KoiColor): KoiColorAssignment {
+  const patchColors: [KoiColor, KoiColor] =
+    body === BODY_COLOR
+      ? [PATCH_COLOR, BLACK_PATCH_COLOR]
+      : body === PATCH_COLOR
+        ? [BODY_COLOR, BLACK_PATCH_COLOR]
+        : [BODY_COLOR, PATCH_COLOR]
+
+  if (Math.random() < 0.5) {
+    const color = patchColors[0]
+    patchColors[0] = patchColors[1]
+    patchColors[1] = color
+  }
+
+  return { body, patch1: patchColors[0], patch2: patchColors[1] }
+}
+
+function createKoiColorAssignments(fishCount: number): KoiColorAssignment[] {
+  const whiteBodyCount = Math.ceil(fishCount * WHITE_BODY_FRACTION)
+  const coloredBodyCount = fishCount - whiteBodyCount
+  const orangeBodyCount = Math.floor(coloredBodyCount / 2)
+  const blackBodyCount = coloredBodyCount - orangeBodyCount
+  const assignments: KoiColorAssignment[] = []
+
+  for (let index = 0; index < whiteBodyCount; index += 1) {
+    assignments.push(createKoiColorAssignment(BODY_COLOR))
+  }
+  for (let index = 0; index < orangeBodyCount; index += 1) {
+    assignments.push(createKoiColorAssignment(PATCH_COLOR))
+  }
+  for (let index = 0; index < blackBodyCount; index += 1) {
+    assignments.push(createKoiColorAssignment(BLACK_PATCH_COLOR))
+  }
+
+  for (let index = assignments.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1))
+    const assignment = assignments[index]
+    assignments[index] = assignments[swapIndex]
+    assignments[swapIndex] = assignment
+  }
+
+  return assignments
+}
+
 function createBodyPatches(): BodyPatch[] {
-  const orangePatchCount = 9 + Math.floor(Math.random() * 4)
-  const orangeAngleOffset = Math.random() * Math.PI * 2
-  const orangeAngleStep = (Math.PI * 2) / orangePatchCount
-  const orangePatches = Array.from({ length: orangePatchCount }, (_, index) => ({
+  const patch1Count = 9 + Math.floor(Math.random() * 4)
+  const patch1AngleOffset = Math.random() * Math.PI * 2
+  const patch1AngleStep = (Math.PI * 2) / patch1Count
+  const patch1 = Array.from({ length: patch1Count }, (_, index) => ({
     center: THREE.MathUtils.lerp(-0.72, 0.72, Math.random()),
     lengthRadius: THREE.MathUtils.lerp(0.2, 0.34, Math.random()),
-    angleCenter: orangeAngleOffset + (index + Math.random()) * orangeAngleStep,
+    angleCenter: patch1AngleOffset + (index + Math.random()) * patch1AngleStep,
     angleRadius: THREE.MathUtils.lerp(0.55, 0.85, Math.random()),
-    color: 'orange' as const,
+    color: 'patch1' as const,
   }))
 
-  const blackPatchCount = 2 + Math.floor(Math.random() * 2)
-  const blackAngleOffset = Math.random() * Math.PI * 2
-  const blackAngleStep = (Math.PI * 2) / blackPatchCount
-  const blackPatches = Array.from({ length: blackPatchCount }, (_, index) => ({
+  const patch2Count = 2 + Math.floor(Math.random() * 2)
+  const patch2AngleOffset = Math.random() * Math.PI * 2
+  const patch2AngleStep = (Math.PI * 2) / patch2Count
+  const patch2 = Array.from({ length: patch2Count }, (_, index) => ({
     center: THREE.MathUtils.lerp(-0.72, 0.72, Math.random()),
     lengthRadius: THREE.MathUtils.lerp(0.2, 0.32, Math.random()),
-    angleCenter: blackAngleOffset + (index + Math.random()) * blackAngleStep,
+    angleCenter: patch2AngleOffset + (index + Math.random()) * patch2AngleStep,
     angleRadius: THREE.MathUtils.lerp(0.55, 0.85, Math.random()),
-    color: 'black' as const,
+    color: 'patch2' as const,
   }))
   const finRootPatches = SIDE_FIN_ATTACHMENTS.flatMap(({ x }) =>
     SIDE_FIN_ANGLES.map((angleCenter) => ({
@@ -153,11 +215,11 @@ function createBodyPatches(): BodyPatch[] {
       lengthRadius: 0.18,
       angleCenter,
       angleRadius: 0.52,
-      color: 'orange' as const,
+      color: 'patch1' as const,
     })),
   )
 
-  return [...orangePatches, ...blackPatches, ...finRootPatches]
+  return [...patch1, ...patch2, ...finRootPatches]
 }
 
 function getBodyProfile(alongBody: number): number {
@@ -173,16 +235,19 @@ function getBodyProfile(alongBody: number): number {
   )
 }
 
-function createBodyGeometry(patches: readonly BodyPatch[]): FishBodyGeometry {
+function createBodyGeometry(
+  patches: readonly BodyPatch[],
+  colorAssignment: KoiColorAssignment,
+): FishBodyGeometry {
   const vertexCount = BODY_RING_COUNT * BODY_VERTICES_PER_RING
   const positions = new Float32Array(vertexCount * 3)
   const colors = new Float32Array(vertexCount * 3)
   const indices = new Uint16Array(
     BODY_LONGITUDINAL_SEGMENTS * BODY_RADIAL_SEGMENTS * 6,
   )
-  const bodyColor = new THREE.Color(BODY_COLOR)
-  const orangeColor = new THREE.Color(PATCH_COLOR)
-  const blackColor = new THREE.Color(BLACK_PATCH_COLOR)
+  const bodyColor = new THREE.Color(colorAssignment.body)
+  const patch1Color = new THREE.Color(colorAssignment.patch1)
+  const patch2Color = new THREE.Color(colorAssignment.patch2)
   const vertexColor = new THREE.Color()
 
   for (let lengthIndex = 0; lengthIndex <= BODY_LONGITUDINAL_SEGMENTS; lengthIndex += 1) {
@@ -207,8 +272,8 @@ function createBodyGeometry(patches: readonly BodyPatch[]): FishBodyGeometry {
         angle,
         patches,
         bodyColor,
-        orangeColor,
-        blackColor,
+        patch1Color,
+        patch2Color,
         vertexColor,
       )
 
@@ -261,25 +326,28 @@ function getBodyVertexColor(
   angle: number,
   patches: readonly BodyPatch[],
   bodyColor: THREE.Color,
-  orangeColor: THREE.Color,
-  blackColor: THREE.Color,
+  patch1Color: THREE.Color,
+  patch2Color: THREE.Color,
   target: THREE.Color,
 ): THREE.Color {
-  let orangeBlend = 0
-  let blackBlend = 0
+  let patch1Blend = 0
+  let patch2Blend = 0
   for (const patch of patches) {
     const blend = getPatchBlend(alongBody, angle, patch)
-    if (patch.color === 'orange') {
-      orangeBlend = Math.max(orangeBlend, blend)
+    if (patch.color === 'patch1') {
+      patch1Blend = Math.max(patch1Blend, blend)
     } else {
-      blackBlend = Math.max(blackBlend, blend)
+      patch2Blend = Math.max(patch2Blend, blend)
     }
   }
-  const totalBlend = orangeBlend + blackBlend
+  const totalBlend = patch1Blend + patch2Blend
   const patchCoverage = Math.min(totalBlend, 1)
-  const blackMix = totalBlend > 0 ? blackBlend / totalBlend : 0
+  const patch2Mix = totalBlend > 0 ? patch2Blend / totalBlend : 0
 
-  return target.copy(orangeColor).lerp(blackColor, blackMix).lerp(bodyColor, 1 - patchCoverage)
+  return target
+    .copy(patch1Color)
+    .lerp(patch2Color, patch2Mix)
+    .lerp(bodyColor, 1 - patchCoverage)
 }
 
 function getPatchBlend(
@@ -391,7 +459,9 @@ export class FishSystem {
   private readonly fish: FishAgent[] = []
   private readonly geometries: THREE.BufferGeometry[] = []
   private readonly materials: THREE.Material[] = []
+  private readonly surfaceWakePositions = new Float32Array(FISH_COUNT * 2)
   private readonly steering = new THREE.Vector3()
+  private pendingSurfaceWakeCount = 0
   private pondRadius: number
   private accumulatedTime = 0
   private disposed = false
@@ -404,11 +474,6 @@ export class FishSystem {
     const bodyMaterial = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.68,
-    })
-    const finMaterial = new THREE.MeshStandardMaterial({
-      color: BODY_COLOR,
-      side: THREE.DoubleSide,
-      roughness: 0.72,
     })
 
     const sharedFins: Array<{
@@ -439,9 +504,18 @@ export class FishSystem {
       }
     }
 
-    for (let index = 0; index < FISH_COUNT; index += 1) {
+    const colorAssignments = createKoiColorAssignments(FISH_COUNT)
+    for (const [index, colorAssignment] of colorAssignments.entries()) {
       const group = new THREE.Group()
-      const body = createBodyGeometry(createBodyPatches())
+      const body = createBodyGeometry(
+        createBodyPatches(),
+        colorAssignment,
+      )
+      const finMaterial = new THREE.MeshStandardMaterial({
+        color: colorAssignment.body,
+        side: THREE.DoubleSide,
+        roughness: 0.72,
+      })
       this.addMesh(
         group,
         body.geometry,
@@ -476,16 +550,27 @@ export class FishSystem {
       }
 
       const spawnAngle = (index / FISH_COUNT) * Math.PI * 2 + Math.random() * 0.5
-      const spawnRadius = Math.sqrt(Math.random()) * pondRadius * 0.35
+      const spawnRadius = Math.sqrt(Math.random()) * pondRadius * 0.85
       const heading = Math.random() * Math.PI * 2
       const speed = THREE.MathUtils.lerp(
         MIN_FISH_SPEED,
         MAX_FISH_SPEED,
         Math.random(),
       )
+      const depth = THREE.MathUtils.lerp(
+        SHALLOWEST_FISH_DEPTH,
+        DEEPEST_FISH_DEPTH,
+        Math.random(),
+      )
+      const sizeScale = THREE.MathUtils.lerp(
+        MIN_FISH_SCALE,
+        MAX_FISH_SCALE,
+        Math.random(),
+      )
+      group.scale.setScalar(sizeScale)
       group.position.set(
         Math.cos(spawnAngle) * spawnRadius,
-        FISH_DEPTH,
+        depth,
         Math.sin(spawnAngle) * spawnRadius,
       )
       group.rotation.y = heading
@@ -500,6 +585,8 @@ export class FishSystem {
         acceleration: new THREE.Vector3(),
         speed,
         cruiseSpeed: speed,
+        depth,
+        sizeScale,
         heading,
         wanderPhase: Math.random() * Math.PI * 2,
         wanderAngularSpeed: THREE.MathUtils.lerp(
@@ -514,6 +601,7 @@ export class FishSystem {
         scatterDirectionZ: 0,
         scatterTimeRemaining: 0,
         scatterStrength: 0,
+        wakeTimeRemaining: Math.random() * FISH_WAKE_INTERVAL,
         bodyGeometry: body.geometry,
         bodyPositionAttribute: body.positionAttribute,
         baseBodyPositions: body.basePositions,
@@ -583,10 +671,24 @@ export class FishSystem {
     }
   }
 
+  drainSurfaceWakePositions(emit: (x: number, z: number) => void): void {
+    const wakeCount = this.pendingSurfaceWakeCount
+    this.pendingSurfaceWakeCount = 0
+
+    for (let index = 0; index < wakeCount; index += 1) {
+      const offset = index * 2
+      emit(
+        this.surfaceWakePositions[offset],
+        this.surfaceWakePositions[offset + 1],
+      )
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return
 
     this.disposed = true
+    this.pendingSurfaceWakeCount = 0
     for (const fish of this.fish) {
       this.scene.remove(fish.group)
     }
@@ -598,6 +700,15 @@ export class FishSystem {
     for (const material of this.materials) {
       material.dispose()
     }
+  }
+
+  private queueSurfaceWake(fish: FishAgent): void {
+    if (this.pendingSurfaceWakeCount >= this.fish.length) return
+
+    const offset = this.pendingSurfaceWakeCount * 2
+    this.surfaceWakePositions[offset] = fish.group.position.x
+    this.surfaceWakePositions[offset + 1] = fish.group.position.z
+    this.pendingSurfaceWakeCount += 1
   }
 
   private addMesh(
@@ -723,8 +834,13 @@ export class FishSystem {
         -Math.sin(fish.heading) * fish.speed,
       )
       fish.group.position.addScaledVector(fish.velocity, deltaSeconds)
-      fish.group.position.y = FISH_DEPTH
+      fish.group.position.y = fish.depth
       fish.group.rotation.y = fish.heading
+      fish.wakeTimeRemaining -= deltaSeconds
+      if (fish.wakeTimeRemaining <= 0) {
+        this.queueSurfaceWake(fish)
+        fish.wakeTimeRemaining += FISH_WAKE_INTERVAL
+      }
       this.recordPosition(fish)
       this.updateBodyGeometry(fish)
       fish.scatterTimeRemaining = Math.max(
@@ -997,7 +1113,9 @@ export class FishSystem {
       const distanceSquared = offsetX * offsetX + offsetZ * offsetZ
       if (distanceSquared === 0) continue
 
-      if (distanceSquared < SEPARATION_RADIUS ** 2) {
+      const pairSeparationRadius =
+        SEPARATION_RADIUS * (fish.sizeScale + other.sizeScale) * 0.5
+      if (distanceSquared < pairSeparationRadius ** 2) {
         const inverseDistanceSquared = 1 / distanceSquared
         separationX -= offsetX * inverseDistanceSquared
         separationZ -= offsetZ * inverseDistanceSquared
@@ -1084,7 +1202,7 @@ export class FishSystem {
     const distanceFromCenter = Math.hypot(position.x, position.z)
     if (distanceFromCenter === 0) return 0
 
-    const safeRadius = this.getSafePondRadius()
+    const safeRadius = this.getSafePondRadius(fish)
     const steeringStart = Math.max(
       safeRadius -
         Math.min(BOUNDARY_MARGIN, safeRadius * BOUNDARY_STEERING_FRACTION),
@@ -1106,8 +1224,37 @@ export class FishSystem {
     )
   }
 
-  private getSafePondRadius(): number {
-    return Math.max(this.pondRadius - BODY_HALF_LENGTH * 2 - 0.5, 0)
+  private getSafePondRadius(fish: FishAgent): number {
+    const position = fish.group.position
+    const distanceFromCenter = Math.hypot(position.x, position.z)
+    if (distanceFromCenter === 0) {
+      return Math.max(
+        this.pondRadius +
+          EDGE_OVERHANG -
+          BODY_HALF_LENGTH * 2 * fish.sizeScale -
+          EDGE_CLEARANCE * fish.sizeScale,
+        0,
+      )
+    }
+
+    const radialX = position.x / distanceFromCenter
+    const radialZ = position.z / distanceFromCenter
+    const headingX = Math.cos(fish.heading)
+    const headingZ = -Math.sin(fish.heading)
+    const tailOutwardFraction = Math.max(
+      0,
+      -(headingX * radialX + headingZ * radialZ),
+    )
+    const trailingBodyLength =
+      BODY_HALF_LENGTH * 2 * fish.sizeScale * tailOutwardFraction
+
+    return Math.max(
+      this.pondRadius +
+        EDGE_OVERHANG -
+        trailingBodyLength -
+        EDGE_CLEARANCE * fish.sizeScale,
+      0,
+    )
   }
 
   private addSteering(
