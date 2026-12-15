@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { AsciiPass } from './AsciiPass'
 import { FishSystem } from './FishSystem'
 import { RippleSim, RIPPLE_SIMULATION_RESOLUTION } from './RippleSim'
 import waterFragmentShader from './shaders/water.frag?raw'
@@ -106,6 +107,7 @@ export class PondApp {
   private readonly scene: THREE.Scene
   private readonly camera: THREE.PerspectiveCamera
   private readonly controls: OrbitControls
+  private readonly asciiPass: AsciiPass
   private readonly fishSystem: FishSystem
   private readonly rippleSim: RippleSim
   private readonly raycaster = new THREE.Raycaster()
@@ -192,6 +194,10 @@ export class PondApp {
 
     this.pondSurface = new THREE.Mesh(this.pondGeometry, this.pondMaterial)
     this.scene.add(this.pondSurface)
+    this.asciiPass = new AsciiPass(
+      this.renderer,
+      this.pondSurface,
+    )
     const initialCanvasWidth = canvas.clientWidth
     const initialCanvasHeight = canvas.clientHeight
     const initialPondRadius =
@@ -236,6 +242,7 @@ export class PondApp {
 
     this.rippleSim.dispose()
     this.fishSystem.dispose()
+    this.asciiPass.dispose()
     this.pondGeometry.dispose()
     this.pondMaterial.dispose()
     this.renderer.dispose()
@@ -247,8 +254,10 @@ export class PondApp {
 
     if (width === 0 || height === 0) return
 
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2)
+    this.renderer.setPixelRatio(pixelRatio)
     this.renderer.setSize(width, height, false)
+    this.asciiPass.setSize(width, height, pixelRatio)
 
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
@@ -423,7 +432,7 @@ export class PondApp {
     this.fishSystem.drainSurfaceWakePositions(this.addFishWakeImpulse)
     this.rippleSim.update(deltaSeconds)
     this.pondMaterial.uniforms.uRippleState.value = this.rippleSim.texture
-    this.renderer.render(this.scene, this.camera)
+    this.asciiPass.render(this.scene, this.camera)
     this.animationFrameId = window.requestAnimationFrame(this.renderFrame)
   }
 }

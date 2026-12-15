@@ -32,7 +32,7 @@ void main() {
   color = mix(color, uBaseColor * 0.8, trough * 0.22);
   color = mix(color, min(uBaseColor + vec3(0.06), vec3(1.0)), crest * 0.2 + rippleShade * 0.18);
 
-  gl_FragColor = vec4(color, 0.75);
+  gl_FragColor = vec4(color, 0.7);
 
   #include <colorspace_fragment>
 }
